@@ -1,0 +1,356 @@
+# 1. Amplicon Sequencing Upstream Analysis
+
+```bash
+# 16S rRNA gene amplicon analysis using nf-core/ampliseq
+nextflow run nf-core/ampliseq \
+  -r 2.15.0 \
+  -profile singularity \
+  -name ampliseq_analysis \
+  --input ./samplesheet.csv \
+  --FW_primer "CCTAYGGGRBGCASCAG" \
+  --RV_primer "GGACTACNNGGGTATCTAAT" \
+  --trunclenf 220 \
+  --trunclenr 220 \
+  --outdir ./16s_analysis_results/
+```
+
+# 2. FEAST Microbial Source Tracking
+
+## 2.1 Metadata Construction
+
+```R
+# FEAST metadata generation for 22 anatomical sites
+output_dir <- "feast_metadata_files"
+dir.create(output_dir, showWarnings = FALSE)
+
+# Metadata for duodenum (representative example)
+metadata_duodenum <- data.frame(
+  SampleID = c(
+    "Sample_Sink_D1",
+    "Source_Oral_1", "Source_Crop_1", "Source_Esophagus_1",
+    "Source_Gizzard_1", "Source_Proventriculus_1", "Source_Jejunum_1",
+    "Source_Ileum_1", "Source_Cecum_1", "Source_Rectum_1", "Source_Cloaca_1",
+    "Source_Air_1", "Source_Cage_1", "Source_Aisle_1",
+    "Source_Water_1", "Source_Keeper_1", "Source_Feed_1"
+  ),
+  Env = c(
+    "Sink",
+    "oral_cavity", "crop", "esophagus", "gizzard", "proventriculus",
+    "jejunum", "ileum", "cecum", "rectum", "cloaca",
+    "air", "cage", "aisle", "drinking_water", "keeper", "feed"
+  )
+)
+write.csv(metadata_duodenum, file.path(output_dir, "metadata_duodenum_sources.csv"), row.names = FALSE)
+
+# Metadata for other sites follows the same structure
+```
+
+## 2.2 Metadata Cleaning & Formatting
+
+```R
+# Load required libraries
+library(tidyverse)
+library(fs)
+
+# Define file paths
+base_path <- "./feast_metadata_preprocess"
+awaiting_path <- path(base_path, "awaiting_processing")
+index_path <- path(base_path, "sample_index")
+output_path <- path(base_path, "processed_metadata")
+dir_create(output_path, showWarnings = FALSE)
+
+# Batch metadata processing
+process_metadata <- function(source_file) {
+  file_prefix <- str_extract(basename(source_file), "^S[1-6]")
+  corresponding_index <- index_files[str_detect(index_files, paste0(file_prefix, "_index\\.csv$"))]
+  
+  source_df <- read_csv(source_file, show_col_types = FALSE)
+  index_df <- read_csv(corresponding_index, show_col_types = FALSE) %>%
+    select(sample_type = 1, analysis_id = 2)
+  
+  result_df <- source_df %>%
+    mutate(env_match = !!sym(colnames(source_df)[2])) %>%
+    left_join(index_df, by = c("env_match" = "sample_type")) %>%
+    mutate(!!colnames(source_df)[1] := ifelse(!is.na(analysis_id), analysis_id, NA)) %>%
+    select(-c(env_match, analysis_id))
+  
+  write_csv(result_df, path(output_path, basename(source_file)))
+}
+
+# Execute processing
+index_files <- dir_ls(index_path, regexp = "S[1-6]_index\\.csv$")
+awaiting_files <- dir_ls(awaiting_path, regexp = "S[1-6]_.*_sources\\.csv$")
+walk(awaiting_files, process_metadata)
+
+
+# Convert cleaned CSV to TXT format
+input_path <- path(base_path, "processed_metadata")
+output_path <- path(base_path, "final_metadata_txt")
+dir_create(output_path, showWarnings = FALSE)
+
+convert_to_txt <- function(input_file) {
+  df <- read_csv(input_file, show_col_types = FALSE) %>%
+    filter(!is.na(!!sym(colnames(df)[1])))
+  
+  output_filename <- str_replace(basename(input_file), "\\.csv$", "\\.txt")
+  write_tsv(df, path(output_path, output_filename), na = "NA")
+}
+
+input_files <- dir_ls(input_path, regexp = "S[1-6]_.*_sources\\.csv$")
+walk(input_files, convert_to_txt)
+```
+
+## 2.3 FEAST Source Tracking Calculation
+
+```R
+# Load libraries
+library(FEAST)
+library(tidyverse)
+library(fs)
+library(ggplot2)
+library(ggpubr)
+library(data.table)
+
+# Define paths
+base_path <- "./microbiome_analysis"
+metadata_path <- path(base_path, "final_metadata_txt")
+otu_path <- "./feature_table.txt"
+result_path <- path(base_path, "feast_results")
+
+# Create output directories
+dir_create(result_path, showWarnings = FALSE)
+dir_create(path(result_path, "logs"), showWarnings = FALSE)
+dir_create(path(result_path, "summary"), showWarnings = FALSE)
+dir_create(path(result_path, "plots"), showWarnings = FALSE)
+
+# Load feature table
+otus <- Load_CountMatrix(otu_path)
+metadata_files <- dir_ls(metadata_path, regexp = "S[1-6]_.*_sources\\.txt$")
+
+# Batch FEAST analysis
+run_feast_batch <- function(metadata_file) {
+  meta_name <- str_remove(basename(metadata_file), "\\.txt$")
+  metadata <- Load_metadata(metadata_file)
+  
+  feast_result <- FEAST(
+    C = otus,
+    metadata = metadata,
+    different_sources_flag = 0,
+    EM_iterations = 10000,
+    dir_path = path(result_path, meta_name),
+    outfile = meta_name
+  )
+  
+  result_df <- data.table(
+    Source = names(feast_result$proportions),
+    Contribution = as.numeric(feast_result$proportions)
+  )
+  fwrite(result_df, path(result_path, "summary", paste0(meta_name, "_contribution.csv")))
+}
+
+walk(metadata_files, run_feast_batch)
+```
+
+## 2.4 Result Aggregation
+
+```R
+# Process FEAST contribution results
+library(tidyverse)
+library(data.table)
+library(ggplot2)
+
+input_path <- "./feast_results/combined_results"
+output_stats <- "./feast_results/statistical_outputs"
+output_plots <- "./feast_results/visualizations"
+dir_create(output_stats, showWarnings = FALSE)
+dir_create(output_plots, showWarnings = FALSE)
+
+process_contribution <- function(file) {
+  site_name <- str_remove(basename(file), "_combined_contributions\\.csv$")
+  dt <- fread(file)
+  
+  dt <- dt %>%
+    mutate(
+      source_env = case_when(
+        Source_Sample == "Unknown" ~ "Unknown",
+        TRUE ~ str_replace(Source_Sample, "^[^_]+_[^_]+_", "")
+      )
+    ) %>%
+    group_by(Individual, source_env) %>%
+    summarise(Mean_Contribution = mean(Contribution_Proportion, na.rm = TRUE), .groups = "drop")
+  
+  stats <- dt %>%
+    group_by(source_env) %>%
+    summarise(
+      Mean = mean(Mean_Contribution, na.rm = TRUE),
+      SD = sd(Mean_Contribution, na.rm = TRUE),
+      SE = SD / sqrt(n()),
+      .groups = "drop"
+    )
+  
+  fwrite(stats, path(output_stats, paste0(site_name, "_statistics.csv")))
+}
+
+combined_files <- dir_ls(input_path, regexp = "_combined_contributions\\.csv$")
+walk(combined_files, process_contribution)
+```
+
+# 3. Downstream Microbiome Analysis
+
+## 3.1 Phylogenetic Tree Construction (QIIME2)
+
+```bash
+# Phylogenetic tree construction
+export WORK_DIR=./microbiota_analysis
+export INTERMEDIATE_DIR=${WORK_DIR}/intermediate_files
+export TREE_DIR=${INTERMEDIATE_DIR}/rooted_tree
+mkdir -p ${TREE_DIR}
+
+# Sequence alignment
+qiime alignment mafft \
+  --i-sequences ${WORK_DIR}/rep_seqs.qza \
+  --o-alignment ${INTERMEDIATE_DIR}/aligned_rep_seqs.qza \
+  --p-n-threads 32
+
+# Mask alignment
+qiime alignment mask \
+  --i-alignment ${INTERMEDIATE_DIR}/aligned_rep_seqs.qza \
+  --o-masked-alignment ${INTERMEDIATE_DIR}/masked_alignment.qza
+
+# Build unrooted tree
+qiime phylogeny fasttree \
+  --i-alignment ${INTERMEDIATE_DIR}/masked_alignment.qza \
+  --o-tree ${INTERMEDIATE_DIR}/unrooted_tree.qza
+
+# Root tree
+qiime phylogeny midpoint-root \
+  --i-tree ${INTERMEDIATE_DIR}/unrooted_tree.qza \
+  --o-rooted-tree ${INTERMEDIATE_DIR}/rooted_tree.qza
+
+# Export tree in Newick format
+qiime tools export \
+  --input-path ${INTERMEDIATE_DIR}/rooted_tree.qza \
+  --output-path ${TREE_DIR}
+```
+
+## Phyloseq Object Construction
+
+```{r}
+# Integrate tree into phyloseq object
+library(phyloseq)
+library(ape)
+
+base_dir <- "./microbiota_analysis"
+tree_file <- file.path(base_dir, "intermediate_files/rooted_tree/tree.nwk")
+ps_raw <- readRDS(file.path(base_dir, "reused_files/dada2_phyloseq.rds"))
+
+tree <- read.tree(tree_file)
+ps_final <- merge_phyloseq(ps_raw, phy_tree(tree))
+
+# Validation
+cat("Phyloseq object validation:\n")
+cat("- OTU table:", !is.null(otu_table(ps_final)), "\n")
+cat("- Taxonomy:", !is.null(tax_table(ps_final)), "\n")
+cat("- Phylogeny:", !is.null(ps_final@phy_tree), "\n")
+cat("- Features:", length(taxa_names(ps_final)), "\n")
+cat("- Tree tips:", length(tree$tip.label), "\n")
+
+saveRDS(ps_final, file.path(base_dir, "reused_files/phyloseq_with_tree.rds"))
+```
+
+## 3.2 Metadata Cleaning and Sample Matching
+
+```{r}
+library(tidyverse)
+library(phyloseq)
+
+base_dir <- "./microbiota_analysis"
+metadata_raw <- read_tsv(file.path(base_dir, "reused_files/sample_metadata.tsv"), show_col_types = FALSE)
+ps_final <- readRDS(file.path(base_dir, "reused_files/phyloseq_with_tree.rds"))
+
+# Clean metadata
+metadata_clean <- metadata_raw %>%
+  rename_with(~ifelse(.x %in% c("sample_id", "Sample_ID"), "SampleID", .x)) %>%
+  mutate(SampleID = as.character(SampleID)) %>%
+  drop_na(SampleID, Biosystem, Site) %>%
+  distinct(SampleID, .keep_all = TRUE)
+
+# Match samples
+ps_samples <- sample_names(ps_final)
+metadata_matched <- metadata_clean %>% filter(SampleID %in% ps_samples)
+
+write_tsv(metadata_matched, file.path(base_dir, "r_visualization/metadata_clean.tsv"))
+```
+
+## 3.3 Alpha and Beta Diversity Analysis
+
+```{r}
+# Unified color scheme for all visualizations
+library(tidyverse)
+library(phyloseq)
+library(ggplot2)
+library(vegan)
+library(ggpubr)
+library(gridExtra)
+
+base_input <- "./microbiota_analysis"
+output_dir <- "./unified_analysis_results"
+dir_create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Load data
+ps_obj <- readRDS(file.path(base_input, "reused_files/phyloseq_with_tree.rds"))
+metadata <- read_tsv(file.path(base_input, "r_visualization/metadata_clean.tsv"), show_col_types = FALSE)
+
+# Generate unified high‑contrast colors
+site_names <- unique(metadata$Site)
+color_palette <- hcl(h = seq(0, 360, length.out = length(site_names)), c = 90, l = 55)
+names(color_palette) <- site_names
+color_palette["Unknown"] <- "#D3D3D3"
+
+# Alpha diversity
+alpha_div <- estimate_richness(ps_obj, measures = c("Observed", "Chao1", "Shannon", "Simpson"))
+alpha_df <- alpha_div %>% rownames_to_column("SampleID") %>% left_join(metadata, by = "SampleID")
+
+# Beta diversity (PCoA)
+bray_dist <- distance(ps_obj, method = "bray")
+pcoa_bray <- ordinate(ps_obj, "PCoA", distance = bray_dist)
+pcoa_df <- pcoa_bray$vectors %>%
+  as.data.frame() %>%
+  rownames_to_column("SampleID") %>%
+  left_join(metadata, by = "SampleID")
+```
+
+## 3.4 Taxonomic Composition Analysis
+
+```{r}
+# Phylum, Genus, and Species‑level composition
+library(tidyverse)
+library(phyloseq)
+library(ggplot2)
+library(pheatmap)
+
+ps_obj <- readRDS("./microbiota_analysis/reused_files/phyloseq_with_tree.rds")
+metadata <- read_tsv("./microbiota_analysis/r_visualization/metadata_clean.tsv", show_col_types = FALSE)
+
+# Taxonomic aggregation function
+aggregate_tax <- function(ps, level) {
+  ps_agg <- tax_glom(ps, taxrank = level, NArm = FALSE)
+  ps_rel <- transform_sample_counts(ps_agg, function(x) x / sum(x) * 100)
+  
+  otu_df <- as.data.frame(otu_table(ps_rel)) %>%
+    rownames_to_column("TaxaID") %>%
+    pivot_longer(-TaxaID, names_to = "SampleID", values_to = "Abundance")
+  
+  tax_df <- as.data.frame(tax_table(ps_agg)) %>%
+    rownames_to_column("TaxaID") %>%
+    select(TaxaID, all_of(level))
+  
+  inner_join(otu_df, tax_df, by = "TaxaID")
+}
+
+# Generate abundance tables
+phy_df <- aggregate_tax(ps_obj, "Phylum") %>% left_join(metadata, by = "SampleID")
+genus_df <- aggregate_tax(ps_obj, "Genus") %>% left_join(metadata, by = "SampleID")
+species_df <- aggregate_tax(ps_obj, "Species") %>% left_join(metadata, by = "SampleID")
+```
+
